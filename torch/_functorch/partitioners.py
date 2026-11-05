@@ -90,7 +90,7 @@ from ._aot_autograd.utils import (
     _is_tangent,
     get_default_generator,
     get_device_rng_state,
-    supports_graphsafe_rng,
+    supports_graphsafe_rng_functionalization,
 )
 from .compile_utils import fx_graph_cse, get_aten_target, raise_getitems
 
@@ -2166,7 +2166,7 @@ def functionalize_rng_ops(
 
         tensor_devices = [c.device for c in candidates if isinstance(c, torch.Tensor)]
         for device in tensor_devices:
-            if supports_graphsafe_rng(device):
+            if supports_graphsafe_rng_functionalization(device):
                 return device
 
         return tensor_devices[0] if tensor_devices else torch.device("cpu")
@@ -2226,7 +2226,9 @@ def functionalize_rng_ops(
         get_device(node_pair["fwd"]) for node_pair in recomputable_rng_ops_map.values()
     )
     # Devices without graphsafe RNG, cpu included, don't count towards the check below.
-    devices = OrderedSet(d for d in devices if d is None or supports_graphsafe_rng(d))
+    devices = OrderedSet(
+        d for d in devices if d is None or supports_graphsafe_rng_functionalization(d)
+    )
     # multiple graphsafe devices won't work with cudagraphs anyway,
     # fallback to non graphsafe rng checkpointing
     multi_graphsafe_devices = len(devices) > 1
@@ -2255,7 +2257,7 @@ def functionalize_rng_ops(
         if (
             use_rng_graphsafe_rng_functionalization
             and device is not None
-            and supports_graphsafe_rng(device)
+            and supports_graphsafe_rng_functionalization(device)
         ):
             last_fwd_input, last_bwd_input = apply_graphsafe_rng_functionalization(
                 fw_module,

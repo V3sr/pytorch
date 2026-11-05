@@ -56,6 +56,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCUDA,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -8403,6 +8404,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             return ObserverMode
 
+        @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5255")
         def test_simple(self, device):
             from torch._prims.rng_prims import graphsafe_run_with_rng_state
 
@@ -8596,6 +8598,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     "cpu" if op == aten.randperm.default else self.device_type,
                 )
 
+        @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5255")
         @parametrize("order", (list(itertools.permutations([0, 1, 2]))))
         def test_uneven_forward_backward(self, device, order):
             ObserverMode = self._make_observer_mode()
@@ -8744,6 +8747,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             out = multi_fn_c(x, y, a, b)
             out[0].sum().backward()
 
+        @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5255")
         def test_retain_graph(self, device):
             ObserverMode = self._make_observer_mode()
             from torch._prims.rng_prims import graphsafe_run_with_rng_state

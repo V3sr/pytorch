@@ -130,19 +130,21 @@ def register_philox_rand():
     )
 
 
-def get_device(args, kwargs):
+def _find_device(args, kwargs) -> torch.device | None:
     if kwargs.get("device"):
-        device = kwargs.get("device")
-        if isinstance(device, str):
-            device = torch.device(device)
-        return device.type
+        return torch.device(kwargs["device"])
 
     for arg in args:
         if isinstance(arg, torch.Tensor):
-            return arg.device.type
+            return arg.device
         if isinstance(arg, torch.device):
-            return arg.type
+            return arg
     return None
+
+
+def get_device(args, kwargs):
+    device = _find_device(args, kwargs)
+    return device.type if device is not None else None
 
 
 def register_run_and_save_rng_state_op():
@@ -176,7 +178,8 @@ def register_run_and_save_rng_state_op():
 
     @run_and_save_rng_state.py_impl(DispatchKey.XPU)
     def impl_xpu(op, *args, **kwargs):
-        return torch.xpu.get_rng_state(), op(*args, **kwargs)
+        device = _find_device(args, kwargs) or "xpu"
+        return torch.xpu.get_rng_state(device), op(*args, **kwargs)
 
     @run_and_save_rng_state.py_impl(DispatchKey.BackendSelect)
     def impl_backend_select(op, *args, **kwargs):
@@ -254,10 +257,11 @@ def register_run_with_rng_state_op():
 
     @run_with_rng_state.py_impl(DispatchKey.XPU)
     def impl_xpu(rng_state, op, *args, **kwargs):
-        current_state = torch.xpu.get_rng_state()
-        torch.xpu.set_rng_state(rng_state)
+        device = _find_device(args, kwargs) or "xpu"
+        current_state = torch.xpu.get_rng_state(device)
+        torch.xpu.set_rng_state(rng_state, device)
         out = op(*args, **kwargs)
-        torch.xpu.set_rng_state(current_state)
+        torch.xpu.set_rng_state(current_state, device)
         return out
 
     @run_with_rng_state.py_impl(ProxyTorchDispatchMode)
