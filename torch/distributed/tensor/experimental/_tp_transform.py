@@ -21,7 +21,7 @@ from torch.export import ExportedProgram
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import GraphModule
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.fx.node import Node
+from torch.fx.node import Argument, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.utils import _pytree as pytree
@@ -239,9 +239,12 @@ def _mark_sharding(
                         op_schema,
                     )
                 else:
-                    output_sharding = DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding(  # type: ignore[assignment]
-                        op_schema,
+                    # Not cached: exported graphs with dynamic shapes carry
+                    # SymInts, which cannot be hashed in the sharding LRU cache.
+                    output_sharding = (
+                        sharding_propagator.propagate_op_sharding_non_cached(op_schema)
                     )
+                    _apply_rewritten_args(node, output_sharding)
                 redistribute_schema = cast(
                     OutputSharding, output_sharding
                 ).redistribute_schema
@@ -276,6 +279,35 @@ def _mark_sharding(
         else:
             raise RuntimeError(f"op code {node.op} not supported")
     return placement_strategies
+
+
+def _apply_rewritten_args(node: Node, output_sharding: OutputSharding) -> None:
+    """
+    Make ``node`` call the op and non-tensor args that sharding propagation rewrote
+    for local shards (e.g. squeeze dims or view shapes), as DTensor dispatch does.
+    Symbolic rewritten args are not graph values, so such nodes are left unchanged.
+    """
+    schema = output_sharding.redistribute_schema
+    if not output_sharding.use_val_from_redistribute_schema or schema is None:
+        return
+    if pytree.tree_any(
+        lambda a: isinstance(a, torch.SymInt),
+        (schema.args_schema, schema.kwargs_schema),
+    ):
+        return
+
+    def has_spec(arg: object) -> bool:
+        return pytree.tree_any(lambda a: isinstance(a, DTensorSpec), arg)
+
+    node.target = schema.op
+    node.args = tuple(
+        node.args[i] if has_spec(arg) else cast(Argument, arg)
+        for i, arg in enumerate(schema.args_schema)
+    )
+    node.kwargs = {
+        k: node.kwargs[k] if has_spec(v) else cast(Argument, v)
+        for k, v in schema.kwargs_schema.items()
+    }
 
 
 def _get_output_spec_from_output_sharding(
@@ -568,11 +600,9 @@ def _get_op_schema(node: Node, placement_strategies: dict[Node, OpSpec]) -> OpSc
     args_schema_list = pytree.tree_map_only(
         Node, lambda arg: placement_strategies[arg].output_specs, node.args
     )
-    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does:
-    # needs_pytree lets propagation see the specs of tensors inside list args
-    # (e.g. cat, index.Tensor), and static_argnum / static_kwargkey put the
-    # non-tensor args into the sharding cache key (otherwise permute(w, [1, 0])
-    # and permute(w, [0, 1]) share one cached output sharding).
+    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does, so
+    # needs_pytree lets propagation see tensor specs inside list args (e.g.
+    # cat, index.Tensor) and static_argnum / static_kwargkey match dispatch.
     sharding_propagator = DTensor._op_dispatcher.sharding_propagator
     schema_info = sharding_propagator.op_to_schema_info.get(op)
     if schema_info is None:
