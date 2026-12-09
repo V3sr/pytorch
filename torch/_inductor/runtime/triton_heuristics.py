@@ -5275,6 +5275,34 @@ def _maybe_filter_configs_for_tma_restrictions(
     return configs
 
 
+def _add_extra_autotune_configs(
+    configs: list[Config], size_hints: dict[str, int], inductor_meta: InductorMeta
+) -> list[Config]:
+    """Append the configs from InductorChoices.extra_kernel_configs. Block sizes
+    are clamped to the size hints; configs that can't launch are dropped."""
+    extra = []
+    for kwargs in inductor_meta.get("extra_autotune_configs", ()):
+        blocks = {}
+        for name, size in kwargs.items():
+            if name.endswith("BLOCK"):
+                prefix = block_to_prefix(name)
+                max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
+                blocks[prefix] = min(size, size_hints[prefix], max_block)
+        # Persistent reductions load whole rows.
+        full_rows = [n for p, n in size_hints.items() if p not in blocks]
+        if math.prod(blocks.values()) * math.prod(full_rows) > TRITON_MAX_TENSOR_NUMEL:
+            continue
+        if any(
+            n > get_max_y_grid()
+            for n in get_yz_grid_extents(size_hints, blocks).values()
+        ):
+            continue
+        triton_kwargs = {f"{p.upper()}BLOCK": n for p, n in blocks.items()}
+        num_warps, num_stages = kwargs["num_warps"], kwargs["num_stages"]
+        extra.append(Config(triton_kwargs, num_warps=num_warps, num_stages=num_stages))
+    return unique_configs(configs + extra) if extra else configs
+
+
 def pointwise(
     size_hints,
     triton_meta: TritonMeta,
@@ -5335,7 +5363,9 @@ def pointwise(
         hinted_configs,
         tile_hint=tile_hint,
         inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
     )
+    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     if return_configs:
@@ -5424,6 +5454,7 @@ def _reduction_configs(
         triton_meta=triton_meta,
         num_dynamic=num_dynamic,
     )
+    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
     r0 = inductor_meta.get("strict_reduction_rblock")
     if r0 is not None:
         configs = copy.deepcopy(configs)
@@ -5703,6 +5734,7 @@ def persistent_reduction(
     configs = _persistent_reduction_configs(
         size_hints, reduction_hint, inductor_meta, triton_meta
     )
+    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
 
     # This key is not added to the inductor meta as its clear from the heuristic
     # choice that it is persistent. Add it and remove it below so that persistent
