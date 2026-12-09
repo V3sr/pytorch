@@ -60,6 +60,14 @@ from ..debug import set_kernel_post_grad_provenance_tracing
 from ..ops_handler import DefaultHandler
 from ..runtime import triton_heuristics
 from ..runtime.benchmarking import benchmarker
+from ..runtime.benchmark_file_cache import (
+    ASSERTION_FALLBACKS,
+    SPILL_REJECTIONS,
+    feature_enabled,
+    load_performance,
+    record_performance_rejection,
+    record_write,
+)
 from ..runtime.hints import (
     AutotuneHint,
     DeviceProperties,
@@ -9588,6 +9596,9 @@ class TritonScheduling(SIMDScheduling):
 
     def __init__(self, scheduler: Scheduler | None) -> None:
         super().__init__(scheduler)
+        self._spill_rejections: dict[
+            tuple[str, torch.device, int], Callable[..., Any]
+        ] = {}
         if scheduler is None or not hasattr(scheduler, "nodes"):
             return
         for node in scheduler.nodes:
@@ -9696,16 +9707,30 @@ class TritonScheduling(SIMDScheduling):
             and isinstance(kernel, SIMDKernel)
             and kernel.optional
         )
+        assertion_fallback = (
+            V.graph.aot_mode
+            and V.graph.cpp_wrapper
+            and config.triton.autotune_at_compile_time
+            and feature_enabled(ASSERTION_FALLBACKS)
+            and (
+                getattr(kernel, "asserts_need_real_inputs", False)
+                or (getattr(kernel, "inductor_meta", None) or {}).get(
+                    "asserts_need_real_inputs", False
+                )
+            )
+        )
         if (
             optional or not wrapper.defines_triton_kernels_as_code()
         ) and async_compile.use_process_pool():
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
-            if optional:
-                async_compile.triton(subs_name, src_code, optional=True)
-            else:
-                async_compile.triton(subs_name, src_code)
+            async_compile.triton(
+                subs_name,
+                src_code,
+                optional=optional,
+                assertion_fallback=assertion_fallback,
+            )
 
         # compile-on-one-rank: the artifact may be built on one machine and run on
         # another, so the wrapper must not embed an absolute cache path (it carries the
@@ -9730,6 +9755,7 @@ class TritonScheduling(SIMDScheduling):
             pin_config=not isinstance(
                 kernel, torch._inductor.select_algorithm.TritonTemplateKernel
             ),
+            assertion_fallback=assertion_fallback,
             **emit_kwargs,
         )
 
@@ -9809,64 +9835,62 @@ class TritonScheduling(SIMDScheduling):
     ) -> tuple[float, str]:
         """Benchmark an already compiled module.
 
-        skip_perf_cache: don't serve the result from the .kernel_perf memo. Callers that
-        need the autotuned winner in mod.triton_.launchers (not just the timing) must set
-        this, since a perf-cache hit returns before the autotuner ever runs.
+        skip_perf_cache bypasses both timings and spill rejections so callers can
+        populate the winner in mod.triton_.launchers.
         """
+        module_path = mod.__file__
+        if module_path is None:
+            raise AssertionError("mod.__file__ must not be None")
+        path = os.path.splitext(module_path)[0] + ".kernel_perf"
         device_interface = get_interface_for_device(V.graph.device_type)
+        device = V.graph.get_current_device_or_throw()
         with (
             preserve_rng_state(),
-            device_interface.device(V.graph.get_current_device_or_throw()),  # type: ignore[attr-defined]
+            device_interface.device(device),  # type: ignore[attr-defined]
             triton_heuristics.disable_caching_autotuner_plugins(),
         ):
-            ms = None
+            if node_names is None:
+                node_names = OrderedSet(["unknown"])
+            log.debug("kernel src code for %s written to: %s", node_names, module_path)
+            reuse_spills = feature_enabled(SPILL_REJECTIONS)
+            timing = load_performance(path, 1, bypass=skip_perf_cache)
+            if timing is not None and (not reuse_spills or math.isfinite(timing[0])):
+                return timing[0], module_path
 
-            def cache_file_path():
-                if mod.__file__ is None:
-                    raise AssertionError("mod.__file__ must not be None")
-                return os.path.splitext(mod.__file__)[0] + ".kernel_perf"
-
-            def store_cache():
-                path = cache_file_path()
-                write_atomic(path, str(ms))
-
-            def load_cache():
-                path = cache_file_path()
-                if os.path.exists(path):
-                    with open(path) as fd:
-                        return float(fd.read())
-                return None
-
-            node_names = (
-                node_names if node_names is not None else OrderedSet(["unknown"])
-            )
-            log.debug(
-                "kernel src code for %s written to: %s",
-                node_names,
-                mod.__file__,
-            )
-            if not skip_perf_cache:
-                ms = load_cache()
-                if ms is not None:
-                    return ms, mod.__file__
+            wrapped_jit_function = mod.triton_
+            spill_key = (module_path, device, n_spills_threshold)
+            if reuse_spills and not skip_perf_cache:
+                rejected = self._spill_rejections.get(spill_key)
+                launchers = wrapped_jit_function.launchers
+                # The same source can resolve to a different launcher after tuning.
+                if (
+                    rejected is not None
+                    and len(launchers) == 1
+                    and launchers[0] is rejected
+                    and not config.triton.disallow_failing_autotune_kernels_TESTING_ONLY
+                ):
+                    record_performance_rejection(path, "spill_limit", reused=True)
+                    return float("inf"), module_path
 
             args = mod.get_args()
             call = mod.call
-            wrapped_jit_function = mod.triton_
             # call once to trigger the compilation
             try:
                 call(wrapped_jit_function.clone_args(*args)[0])
             except Exception as e:
                 if config.triton.disallow_failing_autotune_kernels_TESTING_ONLY:
                     raise
+                if reuse_spills:
+                    record_performance_rejection(path, "warmup_failed")
+                else:
+                    write_atomic(path, "inf")
+                    record_write(path)
                 log.debug(
                     "Exception (%s) in compiling fused nodes %s",
                     e,
                     node_names,
                 )
-                ms = float("inf")
-                store_cache()
-                return ms, mod.__file__
+                return float("inf"), module_path
 
             launchers = wrapped_jit_function.launchers
             if len(launchers) != 1:
@@ -9874,33 +9898,43 @@ class TritonScheduling(SIMDScheduling):
             # n_spills does not necessarily mean it's not profitable to fuse,
             # and sometimes it can be inaccurate
             if launchers[0].n_spills > n_spills_threshold:
-                # skip benchmarking the kernel if there are register spills
-                ms = float("inf")
-            else:
-                device = V.graph.get_current_device_or_throw()
-                # We have to clone the inplace updated arguments to avoid earlier calls
-                # generating out of range indices for later calls.
-                ms = benchmarker.benchmark(
-                    lambda: call(wrapped_jit_function.clone_args(*args)[0]),
-                    device=device,
+                if reuse_spills:
+                    self._spill_rejections[spill_key] = launchers[0]
+                    record_performance_rejection(path, "spill_limit")
+                else:
+                    write_atomic(path, "inf")
+                    record_write(path)
+                log.debug(
+                    "Fusion benchmark rejected for %s: %d register spills exceed %d",
+                    module_path,
+                    launchers[0].n_spills,
+                    n_spills_threshold,
                 )
-                # overhead of cloning args gives bias for fusing the kernel
-                # in the case of mutating/in-placeable second fusion
-                # TODO - would be better as a hook in triton do_bench that reset
-                # the input values between benchmarking
-                if len(wrapped_jit_function.mutated_arg_names) > 0:
-                    ms = ms - benchmarker.benchmark(
-                        lambda: wrapped_jit_function.clone_args(*args),
-                        device=str(device),
-                    )
+                return float("inf"), module_path
+
+            # Clone inplace arguments so earlier calls cannot change later indices.
+            ms = benchmarker.benchmark(
+                lambda: call(wrapped_jit_function.clone_args(*args)[0]),
+                device=device,
+            )
+            # Remove cloning overhead for mutating kernels.
+            if wrapped_jit_function.mutated_arg_names:
+                ms -= benchmarker.benchmark(
+                    lambda: wrapped_jit_function.clone_args(*args), device=str(device)
+                )
+            if reuse_spills and not math.isfinite(ms):
+                record_performance_rejection(path, "nonfinite_timing")
+                log.debug("Invalid fusion benchmark timing for %s: %s", module_path, ms)
+                return float("inf"), module_path
 
             log.debug(
                 "The fused kernel for %s took %.3f ms to run",
                 node_names,
                 ms,
             )
-            store_cache()
-            return ms, mod.__file__
+            write_atomic(path, str(ms))
+            record_write(path)
+            return ms, module_path
 
     def create_kernel_choices(  # type: ignore[override]
         self,
@@ -10088,14 +10122,13 @@ class TritonScheduling(SIMDScheduling):
 
         def load_cache():
             path = cache_file_path()
-            if os.path.exists(path):
-                with open(path) as fd:
-                    return tuple(float(e) for e in fd.read().split())
-            return (None, None)
+            result = load_performance(path, 2)
+            return result if result is not None else (None, None)
 
         def store_cache():
             path = cache_file_path()
             write_atomic(path, str(ms) + " " + str(ms_clone))
+            record_write(path)
 
         total_ms, file_list = 0, []
         total_clone_ms: float = 0.0
