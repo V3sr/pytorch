@@ -53,6 +53,13 @@ class ScalingAlgorithm(enum.IntEnum):
     :math:`2^{-127}` (byte ``0x00``), because E8M0 has no zero encoding.
     """
 
+    NVFP4_E4M3_RN = 1
+    r"""NVFP4 E4M3 nearest-even scaling for 1x16 blocks with supplied outer scales.
+
+    Divide the block maximum by six and its supplied decoding scale, clamp
+    to the E4M3 range from :math:`2^{-6}` to 448, then round to E4M3.
+    """
+
 
 if TYPE_CHECKING:
     from torch.nn.modules.linear_cross_entropy_options import LinearCrossEntropyOptions
@@ -7312,11 +7319,7 @@ def _expand_single_value(v: _Any | list[_Any] | None) -> list[_Any]:
 
 
 def _list_or_empty(l: list[_Any] | None) -> list[_Any]:
-    """Convert None to a list for native_functions list arguments.
-
-    native_functions cannot pass std::optional<ArrayRef<T>>, but can pass an
-    empty vector, so None arguments for lists must be converted explicitly.
-    """
+    r"""Convert ``None`` to an empty list for a non-optional native list argument."""
     return l if l else []
 
 
@@ -7335,14 +7338,15 @@ def quantize_tensor(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
-    r"""quantize_tensor(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False) -> tuple[Tensor, Tensor]
+    r"""quantize_tensor(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor]
 
     Subdivide ``input`` into 2D regions of ``scaling_type`` along the axes
     specified in ``dim``, then quantize according to ``scaling_algorithm``
     and ``qdata_dtype`` and return ``(qdata, scale)`` for use with
     :func:`scaled_mm`.
-    Currently supported formats: ``mxfp8`` and ``mxfp4``. See the code samples
+    Currently supported formats: ``mxfp8``, ``mxfp4``, and ``nvfp4``. See the code samples
     below for how to configure supported formats.
 
     A swizzled scale layout is modeled as packed ``[1, L]`` over the requested
@@ -7385,11 +7389,14 @@ def quantize_tensor(
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
-          ``float16``, ``bfloat16``, or ``float32``.
+          ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
+          the quantized axis to be divisible by 32; dual NVFP4 requires both
+          selected axes to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
-          Currently supported values: ``ScalingType.BlockWise1x32``.
+          Currently supported values: ``ScalingType.BlockWise1x32`` for MXFP
+          and ``ScalingType.BlockWise1x16`` for NVFP4.
         qdata_dtype (:class:`torch.dtype`): The dtype of the resulting quantized
           data. Currently supported values: ``torch.float8_e4m3fn`` and
           ``torch.float4_e2m1fn_x2``. Special value handling is format dependent.
@@ -7401,7 +7408,8 @@ def quantize_tensor(
         scaling_algorithm (ScalingAlgorithm): The algorithm to convert from a
           local region of the ``input`` (with its size specified by ``scaling_type``)
           to the inner scale and inverse inner scale corresponding to that region.
-          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
+          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU`` and
+          ``ScalingAlgorithm.NVFP4_E4M3_RN``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
           Currently supported values: ``SwizzleType.NO_SWIZZLE`` and
           ``SwizzleType.SWIZZLE_32_4_4``.
@@ -7412,6 +7420,22 @@ def quantize_tensor(
           Note that the output scale size is still controlled by ``scaling_type``
           and ``swizzle_type``. If this flag is ``True``, currently only
           ``SwizzleType.SWIZZLE_32_4_4`` is supported. Default: ``False``.
+
+        precalculated_scale (list[Tensor], optional): Supplied decoding scales.
+          NVFP4 requires a list containing one FP32 tensor.
+          Each tensor must be on the input device and broadcastable to ``input``,
+          with singleton dimensions along both axes in ``dim``. For example,
+          ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
+          and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
+          the same supplied scale can be used with :func:`scaled_mm`.
+          A zero supplied scale quantizes to zero, for all-zero planes.
+          MXFP formats require ``None``. Default: ``None``.
+
+          NVFP4 block scales use ``torch.float8_e4m3fn``. For a canonical
+          ``(M, K)`` plane, compact scales have shape ``(M, K // 16)``;
+          swizzled scales have shape ``(1, L)``, where
+          ``L = 512 * ceil(M / 128) * ceil(K / 64)``. Reverse output scales
+          use the transposed plane's dimensions and axis order.
 
     Returns:
         tuple[Tensor, Tensor]: Quantized data preserving the input axis positions,
@@ -7458,6 +7482,15 @@ def quantize_tensor(
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
         ... )
         >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **mxfp4_kwargs)
+        >>> plane_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> nvfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x16,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ...     precalculated_scale=[plane_scale],
+        ... )
+        >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **nvfp4_kwargs)
     """
     # TODO(future PR): add torch.export support for the native quantization op.
     outputs = torch.ops.aten._quantize_tensor.default(
@@ -7468,6 +7501,7 @@ def quantize_tensor(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
+        precalculated_scale=precalculated_scale,
     )
     return outputs[0], outputs[1]
 
@@ -7481,8 +7515,9 @@ def quantize_tensor_dual(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | tuple[list[Tensor], list[Tensor]] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Subdivide ``input`` into 2D regions of ``scaling_type`` along the axes
     specified in ``dim`` as well as ``dim[::-1]``, then quantize according to
@@ -7500,11 +7535,14 @@ def quantize_tensor_dual(
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
-          ``float16``, ``bfloat16``, or ``float32``.
+          ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
+          the quantized axis to be divisible by 32; dual NVFP4 requires both
+          selected axes to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
-          Currently supported values: ``ScalingType.BlockWise1x32``.
+          Currently supported values: ``ScalingType.BlockWise1x32`` for MXFP
+          and ``ScalingType.BlockWise1x16`` for NVFP4.
         qdata_dtype (:class:`torch.dtype`): The dtype of the resulting quantized
           data. Currently supported values: ``torch.float8_e4m3fn`` and
           ``torch.float4_e2m1fn_x2``. Special value handling is format dependent.
@@ -7516,7 +7554,8 @@ def quantize_tensor_dual(
         scaling_algorithm (ScalingAlgorithm): The algorithm to convert from a
           local region of the ``input`` (with its size specified by ``scaling_type``)
           to the inner scale and inverse inner scale corresponding to that region.
-          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
+          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU`` and
+          ``ScalingAlgorithm.NVFP4_E4M3_RN``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
           Currently supported values: ``SwizzleType.SWIZZLE_32_4_4``.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
@@ -7525,6 +7564,24 @@ def quantize_tensor_dual(
           Square scaling is supported only for ``mxfp8``.
           Note that the output scale size is still controlled by ``scaling_type``
           and ``swizzle_type``. Default: ``False``.
+
+        precalculated_scale (list[Tensor] or tuple[list[Tensor], list[Tensor]], optional):
+          Supplied decoding scales. For NVFP4, pass one list to share a scale
+          across both orientations, or a pair of lists in output orientation
+          order. Each list must contain one FP32 tensor.
+          Each tensor must be on the input device and broadcastable to ``input``,
+          with singleton dimensions along both axes in ``dim``. For example,
+          ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
+          and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
+          the same supplied scale can be used with :func:`scaled_mm`.
+          A zero supplied scale quantizes to zero, for all-zero planes.
+          MXFP formats require ``None``. Default: ``None``.
+
+          NVFP4 block scales use ``torch.float8_e4m3fn``. For a canonical
+          ``(M, K)`` plane, compact scales have shape ``(M, K // 16)``;
+          swizzled scales have shape ``(1, L)``, where
+          ``L = 512 * ceil(M / 128) * ceil(K / 64)``. Reverse output scales
+          use the transposed plane's dimensions and axis order.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
@@ -7563,7 +7620,22 @@ def quantize_tensor_dual(
         ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
         ... )
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **mxfp4_kwargs)
+        >>> plane_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> nvfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x16,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ...     precalculated_scale=[plane_scale],
+        ... )
+        >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
+    if isinstance(precalculated_scale, list):
+        first_scales = reverse_scales = precalculated_scale
+    else:
+        first_scales, reverse_scales = (
+            (None, None) if precalculated_scale is None else precalculated_scale
+        )
     outputs = torch.ops.aten._quantize_tensor_dual.default(
         input,
         dim=dim,
@@ -7572,6 +7644,8 @@ def quantize_tensor_dual(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
+        precalculated_scale0=first_scales,
+        precalculated_scale1=reverse_scales,
     )
     return outputs[0], outputs[1], outputs[2], outputs[3]
 
