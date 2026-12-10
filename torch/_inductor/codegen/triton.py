@@ -8356,8 +8356,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
 
         if (
-            config.max_autotune
-            and not config.deterministic
+            not config.deterministic
             and not config.batch_invariant
             and not torch.are_deterministic_algorithms_enabled()
         ):
