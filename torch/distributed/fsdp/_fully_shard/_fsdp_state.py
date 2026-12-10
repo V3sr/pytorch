@@ -184,6 +184,25 @@ class FSDPState(_State):
                     kwargs = kwargs_tuple[0]
         return args, kwargs
 
+    def _wait_for_gradient_reads(self, event: torch.Event | None) -> None:
+        # Reads captured in a CUDA graph run only at replay
+        if self._is_root is None or (
+            self._device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        streams = {
+            stream
+            for state in self._state_ctx.all_states
+            for fsdp_param_group in state._fsdp_param_groups
+            for stream in fsdp_param_group._gradient_allocation_streams()
+        }
+        current_stream = self._device_handle.current_stream()
+        for stream in streams:
+            if event is None:
+                stream.wait_stream(current_stream)
+            else:
+                stream.wait_event(event)
+
     def _lazy_init(self) -> None:
         """
         Lazy initialization represents when all modules' parallelisms have
