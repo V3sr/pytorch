@@ -1391,11 +1391,11 @@ buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     buf0 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
     del buf0
 """,
             )
@@ -1408,10 +1408,10 @@ buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf0, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 """,
             )
 
@@ -1477,10 +1477,10 @@ buf3 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf2 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(arg0_1, buf3, buf2, s77, 512, stream=raw_stream0)
 """,
         )
 
@@ -1571,10 +1571,10 @@ buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 """,
             )
         else:
@@ -1586,10 +1586,10 @@ buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
 if 512*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
 """,
             )
 
@@ -1661,10 +1661,10 @@ semaphores_cuda_0.zero_()
 workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
+    triton_unk_fused_sum_i32_0.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_sum_1.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
+    triton_red_fused_sum_i64_1.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 """,
             )
         else:
@@ -1674,13 +1674,13 @@ else:
 buf0 = empty_strided_cuda((s77, ), (1, ), torch.float32)
 if s27*s77 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_sum_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
+    triton_red_fused_sum_i32_0.run(arg0_1, buf0, s27, s77, s27, stream=raw_stream0)
 else:
     semaphores_cuda_0 = empty_strided_cuda((s77, ), (1, ), torch.uint32)
     semaphores_cuda_0.zero_()
     workspace_0 = empty_strided_cuda((256*s77, ), (1, ), torch.uint8)
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_sum_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
+    triton_unk_fused_sum_i64_1.run(arg0_1, buf0, s27, semaphores_cuda_0, workspace_0, s77, s27, stream=raw_stream0)
     del semaphores_cuda_0, workspace_0
 """,
             )
@@ -1946,29 +1946,29 @@ buf6 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 6*s31*s46)  # alias
 buf7 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 7*s31*s46)  # alias
 buf8 = reinterpret_tensor(buf9, (s31, s46), (s46, 1), 8*s31*s46)  # alias
 if s31*s46 <= 65536:
-    triton_for_fused_0_xnumel_0 = s31*s46
-    triton_for_fused_0_xnumel_1 = s31*s46
-    triton_for_fused_0_xnumel_2 = s31*s46
-    triton_for_fused_0_xnumel_3 = s31*s46
-    triton_for_fused_0_xnumel_4 = s31*s46
-    triton_for_fused_0_xnumel_5 = s31*s46
-    triton_for_fused_0_xnumel_6 = s31*s46
-    triton_for_fused_0_xnumel_7 = s31*s46
-    triton_for_fused_0_xnumel_8 = s31*s46
+    triton_for_fused_i32_0_xnumel_0 = s31*s46
+    triton_for_fused_i32_0_xnumel_1 = s31*s46
+    triton_for_fused_i32_0_xnumel_2 = s31*s46
+    triton_for_fused_i32_0_xnumel_3 = s31*s46
+    triton_for_fused_i32_0_xnumel_4 = s31*s46
+    triton_for_fused_i32_0_xnumel_5 = s31*s46
+    triton_for_fused_i32_0_xnumel_6 = s31*s46
+    triton_for_fused_i32_0_xnumel_7 = s31*s46
+    triton_for_fused_i32_0_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_0_xnumel_0, triton_for_fused_0_xnumel_1, triton_for_fused_0_xnumel_2, triton_for_fused_0_xnumel_3, triton_for_fused_0_xnumel_4, triton_for_fused_0_xnumel_5, triton_for_fused_0_xnumel_6, triton_for_fused_0_xnumel_7, triton_for_fused_0_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i32_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i32_0_xnumel_0, triton_for_fused_i32_0_xnumel_1, triton_for_fused_i32_0_xnumel_2, triton_for_fused_i32_0_xnumel_3, triton_for_fused_i32_0_xnumel_4, triton_for_fused_i32_0_xnumel_5, triton_for_fused_i32_0_xnumel_6, triton_for_fused_i32_0_xnumel_7, triton_for_fused_i32_0_xnumel_8, stream=raw_stream0)
 else:
-    triton_for_fused_1_xnumel_0 = s31*s46
-    triton_for_fused_1_xnumel_1 = s31*s46
-    triton_for_fused_1_xnumel_2 = s31*s46
-    triton_for_fused_1_xnumel_3 = s31*s46
-    triton_for_fused_1_xnumel_4 = s31*s46
-    triton_for_fused_1_xnumel_5 = s31*s46
-    triton_for_fused_1_xnumel_6 = s31*s46
-    triton_for_fused_1_xnumel_7 = s31*s46
-    triton_for_fused_1_xnumel_8 = s31*s46
+    triton_for_fused_i64_1_xnumel_0 = s31*s46
+    triton_for_fused_i64_1_xnumel_1 = s31*s46
+    triton_for_fused_i64_1_xnumel_2 = s31*s46
+    triton_for_fused_i64_1_xnumel_3 = s31*s46
+    triton_for_fused_i64_1_xnumel_4 = s31*s46
+    triton_for_fused_i64_1_xnumel_5 = s31*s46
+    triton_for_fused_i64_1_xnumel_6 = s31*s46
+    triton_for_fused_i64_1_xnumel_7 = s31*s46
+    triton_for_fused_i64_1_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_1_xnumel_0, triton_for_fused_1_xnumel_1, triton_for_fused_1_xnumel_2, triton_for_fused_1_xnumel_3, triton_for_fused_1_xnumel_4, triton_for_fused_1_xnumel_5, triton_for_fused_1_xnumel_6, triton_for_fused_1_xnumel_7, triton_for_fused_1_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i64_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i64_1_xnumel_0, triton_for_fused_i64_1_xnumel_1, triton_for_fused_i64_1_xnumel_2, triton_for_fused_i64_1_xnumel_3, triton_for_fused_i64_1_xnumel_4, triton_for_fused_i64_1_xnumel_5, triton_for_fused_i64_1_xnumel_6, triton_for_fused_i64_1_xnumel_7, triton_for_fused_i64_1_xnumel_8, stream=raw_stream0)
 """,
             )
         elif not split:
@@ -1985,29 +1985,29 @@ buf6 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
 buf7 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
 buf8 = empty_strided_cuda((s31, s46), (s46, 1), torch.float32)
 if s31*s46 <= 65536:
-    triton_for_fused_0_xnumel_0 = s31*s46
-    triton_for_fused_0_xnumel_1 = s31*s46
-    triton_for_fused_0_xnumel_2 = s31*s46
-    triton_for_fused_0_xnumel_3 = s31*s46
-    triton_for_fused_0_xnumel_4 = s31*s46
-    triton_for_fused_0_xnumel_5 = s31*s46
-    triton_for_fused_0_xnumel_6 = s31*s46
-    triton_for_fused_0_xnumel_7 = s31*s46
-    triton_for_fused_0_xnumel_8 = s31*s46
+    triton_for_fused_i32_0_xnumel_0 = s31*s46
+    triton_for_fused_i32_0_xnumel_1 = s31*s46
+    triton_for_fused_i32_0_xnumel_2 = s31*s46
+    triton_for_fused_i32_0_xnumel_3 = s31*s46
+    triton_for_fused_i32_0_xnumel_4 = s31*s46
+    triton_for_fused_i32_0_xnumel_5 = s31*s46
+    triton_for_fused_i32_0_xnumel_6 = s31*s46
+    triton_for_fused_i32_0_xnumel_7 = s31*s46
+    triton_for_fused_i32_0_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_0_xnumel_0, triton_for_fused_0_xnumel_1, triton_for_fused_0_xnumel_2, triton_for_fused_0_xnumel_3, triton_for_fused_0_xnumel_4, triton_for_fused_0_xnumel_5, triton_for_fused_0_xnumel_6, triton_for_fused_0_xnumel_7, triton_for_fused_0_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i32_0.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i32_0_xnumel_0, triton_for_fused_i32_0_xnumel_1, triton_for_fused_i32_0_xnumel_2, triton_for_fused_i32_0_xnumel_3, triton_for_fused_i32_0_xnumel_4, triton_for_fused_i32_0_xnumel_5, triton_for_fused_i32_0_xnumel_6, triton_for_fused_i32_0_xnumel_7, triton_for_fused_i32_0_xnumel_8, stream=raw_stream0)
 else:
-    triton_for_fused_1_xnumel_0 = s31*s46
-    triton_for_fused_1_xnumel_1 = s31*s46
-    triton_for_fused_1_xnumel_2 = s31*s46
-    triton_for_fused_1_xnumel_3 = s31*s46
-    triton_for_fused_1_xnumel_4 = s31*s46
-    triton_for_fused_1_xnumel_5 = s31*s46
-    triton_for_fused_1_xnumel_6 = s31*s46
-    triton_for_fused_1_xnumel_7 = s31*s46
-    triton_for_fused_1_xnumel_8 = s31*s46
+    triton_for_fused_i64_1_xnumel_0 = s31*s46
+    triton_for_fused_i64_1_xnumel_1 = s31*s46
+    triton_for_fused_i64_1_xnumel_2 = s31*s46
+    triton_for_fused_i64_1_xnumel_3 = s31*s46
+    triton_for_fused_i64_1_xnumel_4 = s31*s46
+    triton_for_fused_i64_1_xnumel_5 = s31*s46
+    triton_for_fused_i64_1_xnumel_6 = s31*s46
+    triton_for_fused_i64_1_xnumel_7 = s31*s46
+    triton_for_fused_i64_1_xnumel_8 = s31*s46
     raw_stream0 = get_raw_stream(0)
-    triton_for_fused_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_1_xnumel_0, triton_for_fused_1_xnumel_1, triton_for_fused_1_xnumel_2, triton_for_fused_1_xnumel_3, triton_for_fused_1_xnumel_4, triton_for_fused_1_xnumel_5, triton_for_fused_1_xnumel_6, triton_for_fused_1_xnumel_7, triton_for_fused_1_xnumel_8, stream=raw_stream0)
+    triton_for_fused_i64_1.run(arg0_1, arg3_1, arg4_1, arg5_1, arg6_1, arg7_1, arg8_1, arg9_1, arg10_1, buf0, buf1, buf2, buf3, buf4, buf5, buf6, buf7, buf8, triton_for_fused_i64_1_xnumel_0, triton_for_fused_i64_1_xnumel_1, triton_for_fused_i64_1_xnumel_2, triton_for_fused_i64_1_xnumel_3, triton_for_fused_i64_1_xnumel_4, triton_for_fused_i64_1_xnumel_5, triton_for_fused_i64_1_xnumel_6, triton_for_fused_i64_1_xnumel_7, triton_for_fused_i64_1_xnumel_8, stream=raw_stream0)
 """,
             )
 
@@ -2045,17 +2045,17 @@ buf0 = empty_strided_cuda((s97, s98), (s98, 1), torch.float32)
 buf1 = empty_strided_cuda((s52, s20), (s20, 1), torch.float32)
 buf2 = empty_strided_cuda((s21, s79), (s79, 1), torch.float32)
 if s20*s52 <= 65536 and s21*s79 <= 65536 and s97*s98 <= 65536:
-    triton_poi_fused_0_xnumel_0 = s97*s98
-    triton_poi_fused_0_xnumel_1 = s20*s52
-    triton_poi_fused_0_xnumel_2 = s21*s79
+    triton_poi_fused_i32_0_xnumel_0 = s97*s98
+    triton_poi_fused_i32_0_xnumel_1 = s20*s52
+    triton_poi_fused_i32_0_xnumel_2 = s21*s79
     raw_stream0 = get_raw_stream(0)
-    triton_poi_fused_0.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_0_xnumel_0, triton_poi_fused_0_xnumel_1, triton_poi_fused_0_xnumel_2, stream=raw_stream0)
+    triton_poi_fused_i32_0.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_i32_0_xnumel_0, triton_poi_fused_i32_0_xnumel_1, triton_poi_fused_i32_0_xnumel_2, stream=raw_stream0)
 else:
-    triton_poi_fused_1_xnumel_0 = s97*s98
-    triton_poi_fused_1_xnumel_1 = s20*s52
-    triton_poi_fused_1_xnumel_2 = s21*s79
+    triton_poi_fused_i64_1_xnumel_0 = s97*s98
+    triton_poi_fused_i64_1_xnumel_1 = s20*s52
+    triton_poi_fused_i64_1_xnumel_2 = s21*s79
     raw_stream0 = get_raw_stream(0)
-    triton_poi_fused_1.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_1_xnumel_0, triton_poi_fused_1_xnumel_1, triton_poi_fused_1_xnumel_2, stream=raw_stream0)
+    triton_poi_fused_i64_1.run(arg0_1, arg3_1, arg6_1, buf0, buf1, buf2, triton_poi_fused_i64_1_xnumel_0, triton_poi_fused_i64_1_xnumel_1, triton_poi_fused_i64_1_xnumel_2, stream=raw_stream0)
 """,
         )
 
@@ -2157,12 +2157,12 @@ buf7 = empty_strided_cuda((s52, ), (1, ), torch.float32)
 buf6 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
 if 16*s52 <= 65536 and 16*s97 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_0.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_per_fused_i32_0.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
 else:
     buf0 = empty_strided_cuda((s97, 16), (16, 1), torch.float32)
     buf4 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_1.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_red_fused_i64_1.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
     del buf0, buf4
 """,
             )
@@ -2178,10 +2178,10 @@ buf7 = empty_strided_cuda((s52, ), (1, ), torch.float32)
 buf6 = empty_strided_cuda((s52, 16), (16, 1), torch.float32)
 if 16*s52 <= 65536 and 16*s97 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_0.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_red_fused_i32_0.run(arg0_1, arg2_1, buf0, buf3, buf2, buf4, buf7, buf6, s97, s52, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_1.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
+    triton_per_fused_i64_1.run(arg0_1, arg2_1, buf3, buf2, buf7, buf6, s97, s52, stream=raw_stream0)
 """,
             )
 
@@ -2271,10 +2271,10 @@ semaphores_cuda_0.zero_()
 workspace_0 = empty_strided_cuda((256*s97, ), (1, ), torch.uint8)
 if s97*s98 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_unk_fused_1.run(arg0_1, buf0, s98, semaphores_cuda_0, workspace_0, s97, s98, stream=raw_stream0)
+    triton_unk_fused_i32_1.run(arg0_1, buf0, s98, semaphores_cuda_0, workspace_0, s97, s98, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_2.run(arg0_1, buf0, s98, s97, s98, stream=raw_stream0)
+    triton_red_fused_i64_2.run(arg0_1, buf0, s98, s97, s98, stream=raw_stream0)
 """,
         )
 
