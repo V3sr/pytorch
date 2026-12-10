@@ -15,6 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Sequence
@@ -24,7 +25,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, cast, NamedTuple
 
-from conftest import STEPCURRENT_CACHE_DIR
+from conftest import read_nodeid_file, STEPCURRENT_CACHE_DIR
 
 import torch
 import torch.distributed as dist
@@ -811,12 +812,15 @@ def run_test(
                 # Leave only this pass's failures in lastfailed for the rerun
                 # below.
                 drop_lastfailed(f"test/{test_file}.py::")
+            sub_env = env
+            if options.test_timeout is not None and "--subprocess" in command:
+                sub_env = {**env, "PYTORCH_TEST_TIMEOUT": str(options.test_timeout)}
             ret_code, was_rerun = retry_shell(
                 command,
                 test_directory,
                 stdout=output,
                 stderr=output,
-                env=env,
+                env=sub_env,
                 timeout=timeout,
                 retries=0,
                 label=test_label,
@@ -963,6 +967,184 @@ def try_set_cpp_stack_traces(env, command, set=True):
     return env
 
 
+class _SignalTerminated(BaseException):
+    pass
+
+
+def _format_timeout(seconds: int) -> str:
+    return (
+        f"{seconds // 60}min" if seconds >= 60 and seconds % 60 == 0 else f"{seconds}s"
+    )
+
+
+def _lastrun_token(cache_dir: Path) -> tuple[str | None, int]:
+    path = cache_dir / "lastrun"
+    try:
+        return path.read_text(), path.stat().st_mtime_ns
+    except OSError:
+        return None, 0
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGINT)
+        if hasattr(os, "waitid"):
+            # Keep the leader unreaped until SIGKILL so its PGID cannot be reused.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    if (
+                        os.waitid(
+                            os.P_PID,
+                            proc.pid,
+                            os.WEXITED | os.WNOWAIT | os.WNOHANG,
+                        )
+                        is not None
+                    ):
+                        break
+                except ChildProcessError:
+                    break
+                time.sleep(0.05)
+        else:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+        # Always SIGKILL the group so children ignoring SIGINT do not outlive pytest.
+        # macOS returns EPERM when only zombie processes remain in the group.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _run_with_test_timeout(
+    command,
+    test_directory,
+    env,
+    output,
+    cache_dir: Path,
+    test_timeout: int,
+    file_timeout: int | None,
+    label: str,
+) -> tuple[int, str]:
+    """Run pytest and kill its process group if any single test (or startup)
+    exceeds test_timeout seconds, or total elapsed exceeds file_timeout.
+    Returns (exit_code, timeout_kind) where timeout_kind is '', 'test',
+    'startup', or 'file'."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    started = time.monotonic()
+    last_progress = started
+    last_token = _lastrun_token(cache_dir)
+    started_a_test = False
+    kwargs: dict[str, Any] = {
+        "universal_newlines": True,
+        "cwd": test_directory,
+        "env": env,
+        "stdout": output,
+        "stderr": output,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    unset = object()
+    prev_sigterm: Any = unset
+    proc: subprocess.Popen[Any] | None = None
+    try:
+        if os.name == "posix" and threading.current_thread() is threading.main_thread():
+            current = signal.getsignal(signal.SIGTERM)
+            if current != signal.SIG_IGN:
+
+                def _on_sigterm(signum, frame):
+                    raise _SignalTerminated
+
+                prev_sigterm = current
+                signal.signal(signal.SIGTERM, _on_sigterm)
+        proc = subprocess.Popen(command, **kwargs)
+        while True:
+            ret = proc.poll()
+            if ret is not None:
+                return ret, ""
+            now = time.monotonic()
+            token = _lastrun_token(cache_dir)
+            if token != last_token:
+                last_token = token
+                last_progress = now
+                started_a_test = True
+            hit: tuple[int, str] | None = None
+            if now - last_progress >= test_timeout:
+                hit = (test_timeout, "test" if started_a_test else "startup")
+            elif file_timeout is not None and now - started >= file_timeout:
+                hit = (file_timeout, "file")
+            if hit is not None:
+                limit_s, kind = hit
+                if prev_sigterm is not unset:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                _terminate_process_group(proc)
+                limit = _format_timeout(limit_s)
+                suffix = f" ({label})" if label else ""
+                print(
+                    f"Command took >{limit}, returning 124{suffix}",
+                    file=output,
+                    flush=True,
+                )
+                return 124, kind
+            time.sleep(min(0.5, test_timeout / 4))
+    except _SignalTerminated:
+        if prev_sigterm is not unset:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if proc is not None:
+            _terminate_process_group(proc)
+        handler, prev_sigterm = prev_sigterm, unset
+        if os.name == "posix" and handler is not unset:
+            signal.signal(
+                signal.SIGTERM,
+                handler if handler is not None else signal.SIG_DFL,
+            )
+        if callable(handler):
+            handler(signal.SIGTERM, None)
+            raise SystemExit(128 + signal.SIGTERM) from None
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise SystemExit(128 + signal.SIGTERM) from None
+    except KeyboardInterrupt:
+        if prev_sigterm is not unset:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if proc is not None:
+            _terminate_process_group(proc)
+        raise
+    except BaseException:
+        if prev_sigterm is not unset:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if proc is not None and proc.poll() is None:
+            if os.name == "posix":
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait()
+        raise
+    finally:
+        if prev_sigterm is not unset:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if proc is not None and proc.poll() is None:
+            if os.name == "posix":
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            proc.wait()
+        if prev_sigterm is not unset:
+            signal.signal(
+                signal.SIGTERM,
+                prev_sigterm if prev_sigterm is not None else signal.SIG_DFL,
+            )
+
+
 def run_test_retries(
     command,
     test_directory,
@@ -975,6 +1157,11 @@ def run_test_retries(
     options,
     test_label="",
 ):
+    test_timeout = (
+        None
+        if getattr(options, "pytest_xdist_workers", None) is not None
+        else getattr(options, "test_timeout", None)
+    )
     # Run the test with -x to stop at first failure.  Rerun the test by itself.
     # If it succeeds, move on to the rest of the tests in a new process.  If it
     # still fails, see below
@@ -1001,7 +1188,9 @@ def run_test_retries(
         except FileNotFoundError:
             return None
 
-    def finish_torchci_report(ret_code: int, signal_name: str) -> None:
+    def finish_torchci_report(
+        ret_code: int, signal_name: str, limit_seconds: int | None
+    ) -> None:
         # The report writer publishes the run in flight next to lastrun; a process
         # that died left it unrecorded (torchci/README.md).
         if not HAS_TORCHCI_REPORTS:
@@ -1018,7 +1207,9 @@ def run_test_retries(
             if inflight is None or ret_code in (2, 3, 4):
                 return
             if ret_code == 124:
-                limit = f" after {timeout // 60}min" if timeout else ""
+                limit = (
+                    f" after {_format_timeout(limit_seconds)}" if limit_seconds else ""
+                )
                 plugin.append_run(inflight, "timed_out", f"timed out{limit}")
             else:
                 summary = f"exit code {ret_code}{signal_name}"
@@ -1029,23 +1220,43 @@ def run_test_retries(
     print_items = ["--print-items"]
     sc_command = f"--sc={stepcurrent_key}"
     while True:
-        ret_code, _ = retry_shell(
-            command + [sc_command] + print_items,
-            test_directory,
-            stdout=output,
-            stderr=output,
-            env=env,
-            timeout=timeout,
-            retries=0,  # no retries here, we do it ourselves, this is because it handles timeout exceptions well
-            label=test_label,
-        )
+        cmd = command + [sc_command] + print_items
+        timeout_kind = ""
+        if test_timeout is not None:
+            ret_code, timeout_kind = _run_with_test_timeout(
+                cmd,
+                test_directory,
+                env,
+                output,
+                cache_dir,
+                test_timeout,
+                timeout,
+                test_label,
+            )
+        else:
+            ret_code, _ = retry_shell(
+                cmd,
+                test_directory,
+                stdout=output,
+                stderr=output,
+                env=env,
+                timeout=timeout,
+                retries=0,  # no retries here, we do it ourselves, this is because it handles timeout exceptions well
+                label=test_label,
+            )
         ret_code = 0 if ret_code == 5 else ret_code
         if ret_code == 0 and not sc_command.startswith("--rs="):
             break  # Got to the end of the test suite successfully
         signal_name = f" ({SIGNALS_TO_NAMES_DICT[-ret_code]})" if ret_code < 0 else ""
         print_to_file(f"Got exit code {ret_code}{signal_name}")
+        if ret_code == 124 and timeout_kind == "startup":
+            print_to_file(
+                "Timed out before any test started; aborting without blaming prior test"
+            )
+            break
         if ret_code != 0:
-            finish_torchci_report(ret_code, signal_name)
+            timed_out_limit = test_timeout if timeout_kind == "test" else timeout
+            finish_torchci_report(ret_code, signal_name, timed_out_limit)
 
         # Read what just failed/ran
         try:
@@ -1064,6 +1275,11 @@ def run_test_retries(
         env = try_set_cpp_stack_traces(env, command, set=False)
         if ret_code != 0:
             num_failures[current_failure] += 1
+        if ret_code == 124 and timeout_kind == "test":
+            # Do not burn multiple timeout windows retrying a hung test.
+            num_failures[current_failure] = max(
+                num_failures[current_failure], NUM_PROCESS_RETRIES + 1
+            )
 
         if ret_code == 124:
             # A timeout where we know which test was in flight. This is for the
@@ -1126,21 +1342,85 @@ def run_test_retries(
     return ret_code, any(x > 0 for x in num_failures.values())
 
 
+_CLASS_SUPERVISOR_VALUE_ARGS = frozenset(
+    {
+        "-m",
+        "-p",
+        "--nodeid-file",
+        "--pytest-single-test",
+        "--tb",
+        "--durations",
+        "--maxfail",
+    }
+)
+_CLASS_SUPERVISOR_FLAG_ARGS = frozenset(
+    {
+        "--import-slow-tests",
+        "--import-disabled-tests",
+        "--showlocals",
+        "-s",
+        "-q",
+    }
+)
+
+
+def _class_supervisor_nodeids(args, test_file):
+    """Validate additional_args for run_test_with_class_supervisors.
+
+    Returns (ok, nodeids): ok is True when every flag in args composes safely
+    with per-class -k filtering; nodeids is the non-empty set of selected
+    nodeids for test_file if --nodeid-file was given, else None.
+    """
+    nodeid_file = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in _CLASS_SUPERVISOR_FLAG_ARGS or re.fullmatch(r"-v+", arg):
+            i += 1
+        elif arg in _CLASS_SUPERVISOR_VALUE_ARGS:
+            if i + 1 >= len(args):
+                return False, None
+            if arg == "--nodeid-file":
+                nodeid_file = args[i + 1]
+            i += 2
+        elif "=" in arg and arg.split("=", 1)[0] in _CLASS_SUPERVISOR_VALUE_ARGS:
+            opt, val = arg.split("=", 1)
+            if opt == "--nodeid-file":
+                nodeid_file = val
+            i += 1
+        elif len(arg) > 2 and arg[:2] in ("-m", "-p"):
+            i += 1
+        else:
+            return False, None
+    if nodeid_file is None:
+        return True, None
+    prefix = f"test/{test_file}.py::"
+    try:
+        raw = read_nodeid_file(nodeid_file)
+    except (OSError, ValueError):
+        return False, None
+    ids = {nid for nid in raw if nid.startswith(prefix)}
+    if not ids:
+        return False, None
+    return True, ids
+
+
 def run_test_with_class_supervisors(test_module, test_directory, options, classes):
     """Run each of ``classes`` in one process; other tests keep --subprocess."""
-    args = options.additional_args
+    args_ok, file_nodeids = _class_supervisor_nodeids(
+        options.additional_args, test_module.name
+    )
     # Only split plain full-file runs; other modes keep per-test isolation.
     if (
         not options.pytest
         or not test_module.test.is_full_file()
         or options.pytest_k_expr
         or options.pytest_xdist_workers is not None
-        or options.continue_through_error
         or options.coverage
         or options.dynamo
         or options.inductor
         or RERUN_DISABLED_TESTS
-        or (args and not (len(args) == 2 and args[0] == "-m"))
+        or not args_ok
     ):
         return run_test_with_subprocess(test_module, test_directory, options)
 
@@ -1149,11 +1429,50 @@ def run_test_with_class_supervisors(test_module, test_directory, options, classe
         subset_options.pytest_k_expr = expression
         return subset_options
 
+    prefix = f"test/{test_module.name}.py::"
+    local_ids = (
+        [nid.removeprefix(prefix).lower() for nid in file_nodeids]
+        if file_nodeids is not None
+        else None
+    )
+    ret_code = 0
     for name in classes:
+        if local_ids is not None and not any(
+            name.lower() in local for local in local_ids
+        ):
+            continue
         if result := run_test(test_module, test_directory, subset(name)):
-            return result
-    rest = subset(f"not ({' or '.join(classes)})")
-    return run_test_with_subprocess(test_module, test_directory, rest)
+            if not options.continue_through_error:
+                return result
+            ret_code = ret_code or result
+    if local_ids is None or any(
+        all(c.lower() not in local for c in classes) for local in local_ids
+    ):
+        rest = subset(f"not ({' or '.join(classes)})")
+        if result := run_test_with_subprocess(test_module, test_directory, rest):
+            ret_code = ret_code or result
+    return ret_code
+
+
+_CLASS_SUPERVISOR_CLASSES = {
+    "distributed/test_c10d_gloo": (
+        "ProcessGroupGlooTest",
+        "ProcessGroupGlooLazyInitTest",
+        "DistributedDataParallelTest",
+    ),
+    "distributed/test_c10d_common": (
+        "PythonProcessGroupExtensionTest",
+        "ProcessGroupWithDispatchedCollectivesTests",
+        "LocalRankTest",
+    ),
+    "distributed/test_c10d_nccl": (
+        "DistributedDataParallelTest",
+        "CommTest",
+        "NCCLTraceTest",
+        "WorkHookTest",
+    ),
+    "distributed/test_pg_wrapper": ("ProcessGroupGlooWrapperTest",),
+}
 
 
 def run_gloo_test(test_module, test_directory, options):
@@ -1161,11 +1480,7 @@ def run_gloo_test(test_module, test_directory, options):
         test_module,
         test_directory,
         options,
-        (
-            "ProcessGroupGlooTest",
-            "ProcessGroupGlooLazyInitTest",
-            "DistributedDataParallelTest",
-        ),
+        _CLASS_SUPERVISOR_CLASSES["distributed/test_c10d_gloo"],
     )
 
 
@@ -1174,11 +1489,7 @@ def run_common_test(test_module, test_directory, options):
         test_module,
         test_directory,
         options,
-        (
-            "PythonProcessGroupExtensionTest",
-            "ProcessGroupWithDispatchedCollectivesTests",
-            "LocalRankTest",
-        ),
+        _CLASS_SUPERVISOR_CLASSES["distributed/test_c10d_common"],
     )
 
 
@@ -1187,13 +1498,16 @@ def run_nccl_test(test_module, test_directory, options):
         test_module,
         test_directory,
         options,
-        ("DistributedDataParallelTest", "CommTest", "NCCLTraceTest", "WorkHookTest"),
+        _CLASS_SUPERVISOR_CLASSES["distributed/test_c10d_nccl"],
     )
 
 
 def run_pg_wrapper_test(test_module, test_directory, options):
     return run_test_with_class_supervisors(
-        test_module, test_directory, options, ("ProcessGroupGlooWrapperTest",)
+        test_module,
+        test_directory,
+        options,
+        _CLASS_SUPERVISOR_CLASSES["distributed/test_pg_wrapper"],
     )
 
 
@@ -1938,6 +2252,12 @@ def parse_args():
         default=IS_CI and not strtobool(os.environ.get("NO_TEST_TIMEOUT", "False")),
     )
     parser.add_argument(
+        "--test-timeout",
+        type=int,
+        default=None,
+        help="Per-test timeout in seconds; kills a hung test without retrying it",
+    )
+    parser.add_argument(
         "--enable-td",
         action="store_true",
         help="Enables removing tests based on TD",
@@ -2032,6 +2352,8 @@ def parse_args():
     if "--" in extra:
         extra.remove("--")
     args.additional_args = extra
+    if args.test_timeout is not None and args.test_timeout <= 0:
+        parser.error("--test-timeout must be a positive integer")
     return args
 
 
@@ -2605,6 +2927,9 @@ def run_tests(
             finally:
                 del os.environ["NUM_PARALLEL_PROCS"]
             finish(failure)
+
+        if not selected_tests_parallel:
+            return
 
         # This is used later to constrain memory per proc on the GPU. On ROCm
         # the number of procs is the number of GPUs, so we don't need to do this.

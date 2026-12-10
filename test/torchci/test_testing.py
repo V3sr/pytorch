@@ -30,6 +30,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     subtest,
     TEST_CUDA,
+    TEST_WITH_ASAN,
     TEST_WITH_CROSSREF,
     TEST_WITH_ROCM,
     TestCase,
@@ -1497,6 +1498,429 @@ class TestEnvVarValues(TestCase):
         with unittest.mock.patch.dict(os.environ, {"FOO_EV_SPACE": "a b"}):
             self._def_setting("FOO_EV_SPACE", env_var="FOO_EV_SPACE")
         self.assertIn("FOO_EV_SPACE='a b'", TestEnvironment.repro_env_var_prefix())
+
+
+@unittest.skipIf(IS_WINDOWS, "Skipping because doesn't work for windows")
+@unittest.skipIf(IS_SANDCASTLE, "Skipping because doesn't work on sandcastle")
+@skipIfTorchDynamo("subprocess test does not need Dynamo coverage")
+@unittest.skipIf(TEST_WITH_CROSSREF, "subprocess test does not need crossref coverage")
+@unittest.skipIf(
+    TEST_CUDA or TEST_WITH_ROCM, "timeout and supervisor logic doesn't depend on device"
+)
+@unittest.skipIf(TEST_WITH_ASAN, "timing-sensitive timeout test")
+class TestRunTestSupervisorsAndTimeouts(TestCase):
+    @staticmethod
+    def _is_alive_linux(pid: int) -> bool:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return False
+        _, sep, after = stat.rpartition(")")
+        if not sep:
+            return False
+        fields = after.split()
+        return bool(fields) and fields[0] != "Z"
+
+    def test_class_supervisors(self) -> None:
+        run_test = importlib.import_module("run_test")
+        self.assertTrue(
+            set(run_test._CLASS_SUPERVISOR_CLASSES) <= set(run_test.CUSTOM_HANDLERS)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ids_path = Path(tmp, "ids")
+            ids_path.write_text(
+                "\n".join(
+                    [
+                        "test/distributed/test_c10d_common.py::LocalRankTest::test_a",
+                        "test/distributed/test_c10d_common.py::OtherTest::test_b",
+                        "test/other_file.py::Foo::test_c",
+                    ]
+                )
+            )
+            args = [
+                f"--nodeid-file={ids_path}",
+                "-p",
+                "no:prune_skips_plugin",
+                "--import-slow-tests",
+                "--import-disabled-tests",
+                "-m",
+                "not periodic and not periodic_daily",
+            ]
+            ok, nids = run_test._class_supervisor_nodeids(
+                args, "distributed/test_c10d_common"
+            )
+            self.assertTrue(ok)
+            self.assertEqual(
+                nids,
+                {
+                    "test/distributed/test_c10d_common.py::LocalRankTest::test_a",
+                    "test/distributed/test_c10d_common.py::OtherTest::test_b",
+                },
+            )
+            for bad in (
+                [*args, "-k", "foo"],
+                ["--subprocess"],
+                ["--multigpu-min-gpus", "4"],
+            ):
+                self.assertEqual(
+                    run_test._class_supervisor_nodeids(
+                        bad, "distributed/test_c10d_common"
+                    ),
+                    (False, None),
+                )
+
+            options = unittest.mock.Mock(
+                pytest=True,
+                pytest_k_expr=None,
+                pytest_xdist_workers=None,
+                continue_through_error=True,
+                coverage=False,
+                dynamo=False,
+                inductor=False,
+                additional_args=args,
+            )
+            module = unittest.mock.Mock(name="distributed/test_c10d_common")
+            module.name = "distributed/test_c10d_common"
+            module.test.is_full_file.return_value = True
+            seen: list[tuple[str, str | None]] = []
+
+            def fake_run(mod: Any, d: Any, opts: Any) -> int:
+                seen.append(("supervisor", opts.pytest_k_expr))
+                return 1
+
+            def fake_sub(mod: Any, d: Any, opts: Any) -> int:
+                seen.append(("subprocess", opts.pytest_k_expr))
+                return 0
+
+            with (
+                unittest.mock.patch.object(run_test, "run_test", side_effect=fake_run),
+                unittest.mock.patch.object(
+                    run_test, "run_test_with_subprocess", side_effect=fake_sub
+                ),
+            ):
+                rc = run_test.run_common_test(module, tmp, options)
+            self.assertEqual(rc, 1)
+            expected_classes = " or ".join(
+                run_test._CLASS_SUPERVISOR_CLASSES["distributed/test_c10d_common"]
+            )
+            self.assertEqual(
+                seen,
+                [
+                    ("supervisor", "LocalRankTest"),
+                    ("subprocess", f"not ({expected_classes})"),
+                ],
+            )
+
+            ids_path.write_text(
+                "test/distributed/test_c10d_common.py::LocalRankTest::test_a\n"
+            )
+            seen.clear()
+            with (
+                unittest.mock.patch.object(run_test, "run_test", side_effect=fake_run),
+                unittest.mock.patch.object(
+                    run_test, "run_test_with_subprocess", side_effect=fake_sub
+                ),
+            ):
+                rc = run_test.run_common_test(module, tmp, options)
+            self.assertEqual(rc, 1)
+            self.assertEqual(seen, [("supervisor", "LocalRankTest")])
+
+    def test_per_test_timeout_does_not_cap_whole_file_else_path(self) -> None:
+        run_test = importlib.import_module("run_test")
+        with unittest.mock.patch.object(
+            sys, "argv", ["run_test.py", "--test-timeout=15"]
+        ):
+            options = run_test.parse_args()
+        options.pytest = True
+        options.pipe_logs = False
+        options.enable_timeout = False
+        options.pytest_xdist_workers = 2
+        captured: list[tuple[Any, Any]] = []
+
+        def fake_retry_shell(command, *args, **kwargs):
+            captured.append((kwargs.get("timeout"), kwargs.get("env")))
+            return 0, False
+
+        test = run_test.ShardedTest("inductor/test_flex_attention", 1, 1, 600)
+        with (
+            unittest.mock.patch.object(run_test, "retry_shell", fake_retry_shell),
+            unittest.mock.patch.object(
+                run_test, "drop_lastfailed", lambda prefix: None
+            ),
+        ):
+            rc = run_test.run_test(test, str(_TEST_DIR), options)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured[0][0], None)
+        self.assertNotIn("PYTORCH_TEST_TIMEOUT", captured[0][1])
+
+        # --subprocess forwards PYTORCH_TEST_TIMEOUT instead of capping whole file.
+        captured.clear()
+        options.pytest_xdist_workers = None
+        with unittest.mock.patch.object(run_test, "retry_shell", fake_retry_shell):
+            rc = run_test.run_test(
+                test, str(_TEST_DIR), options, extra_unittest_args=["--subprocess"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured[0][0], None)
+        self.assertEqual(captured[0][1]["PYTORCH_TEST_TIMEOUT"], "15")
+
+    def test_per_test_timeout_kills_sigint_ignoring_child_and_continues(self) -> None:
+        run_test = importlib.import_module("run_test")
+        fixture = _REPORT_TESTDATA / "timeout_hang_report.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            child_pid_file = tmp_path / "child.pid"
+            reports_dir = tmp_path / "reports"
+            reports_dir.mkdir()
+            cmd = [
+                sys.executable,
+                str(fixture),
+                "--use-pytest",
+                "-o",
+                f"cache_dir={tmp_path / '.pytest_cache'}",
+                "-p",
+                "no:xdist",
+                "-x",
+                "--reruns=0",
+                f"--save-torchci-reports={reports_dir}",
+            ]
+            out_path = tmp_path / "out.log"
+            options = types.SimpleNamespace(
+                upload_artifacts_while_running=False, test_timeout=30
+            )
+            env = _REPORT_CHILD_ENV | {"TIMEOUT_CHILD_PID_FILE": str(child_pid_file)}
+            with (
+                unittest.mock.patch.object(run_test, "REPO_ROOT", tmp_path),
+                open(out_path, "w") as out_f,
+            ):
+                rc, was_rerun = run_test.run_test_retries(
+                    cmd,
+                    str(_REPORT_TESTDATA),
+                    env,
+                    None,
+                    "timeout_hang",
+                    out_f,
+                    True,
+                    "timeout_hang_report",
+                    options,
+                    "timeout_hang_report 1/1",
+                )
+            log_text = out_path.read_text()
+            self.assertEqual(rc, 1, log_text)
+            self.assertTrue(was_rerun)
+            self.assertIn("TIMED OUT:", log_text)
+            self.assertEqual(log_text.count("Command took >30s, returning 124"), 1)
+            child_pid = int(child_pid_file.read_text())
+            if Path("/proc").is_dir():
+                deadline = time.monotonic() + 10
+                while self._is_alive_linux(child_pid):
+                    self.assertLess(
+                        time.monotonic(), deadline, "SIGINT-ignoring child survived"
+                    )
+                    time.sleep(0.05)
+            verdicts = {}
+            for report_file in reports_dir.glob("*.jsonl"):
+                for line in report_file.read_text().splitlines():
+                    row = json.loads(line)
+                    if row.get("type") == "run":
+                        verdicts[row["case_name"]] = (
+                            row["outcome"],
+                            row["outcome_summary"],
+                        )
+            self.assertEqual(verdicts["test_1_fast"][0], "passed")
+            self.assertEqual(
+                verdicts["test_2_hang"], ("timed_out", "timed out after 30s")
+            )
+            self.assertEqual(verdicts["test_3_after"][0], "passed")
+
+    def test_subprocess_timeout_group_kill_and_report(self) -> None:
+        # 1. retry_shell with retry_on_timeout=False and start_new_session=True
+        # kills a SIGINT-ignoring child and does not retry.
+        with tempfile.TemporaryDirectory() as tmp:
+            child_pid_file = Path(tmp) / "child.pid"
+            child_script = (
+                "import signal, time; "
+                "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                "time.sleep(120)"
+            )
+            parent_script = (
+                "import subprocess, sys, time; "
+                "from pathlib import Path; "
+                f"p = subprocess.Popen([sys.executable, '-c', {child_script!r}]); "
+                f"Path({str(child_pid_file)!r}).write_text(str(p.pid)); "
+                "time.sleep(120)"
+            )
+            rc, was_rerun = common_utils.retry_shell(
+                [sys.executable, "-c", parent_script],
+                timeout=2,
+                retries=1,
+                retry_on_timeout=False,
+                start_new_session=True,
+            )
+            self.assertEqual((rc, was_rerun), (124, False))
+            child_pid = int(child_pid_file.read_text())
+            if Path("/proc").is_dir():
+                deadline = time.monotonic() + 10
+                while self._is_alive_linux(child_pid):
+                    self.assertLess(
+                        time.monotonic(), deadline, "subprocess child survived"
+                    )
+                    time.sleep(0.05)
+
+        # 2. End-to-end --subprocess with PYTORCH_TEST_TIMEOUT records timed_out
+        # in torchci's JSONL report and runs remaining tests without retrying.
+        fixture = _REPORT_TESTDATA / "timeout_hang_report.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            child_pid_file = tmp_path / "sub_child.pid"
+            reports_dir = tmp_path / "reports"
+            reports_dir.mkdir()
+            env = _REPORT_CHILD_ENV | {
+                "PYTORCH_TEST_TIMEOUT": "30",
+                "TIMEOUT_CHILD_PID_FILE": str(child_pid_file),
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(fixture),
+                    "--use-pytest",
+                    "--subprocess",
+                    "-o",
+                    f"cache_dir={tmp_path / '.pytest_cache'}",
+                    "-p",
+                    "no:xdist",
+                    f"--save-torchci-reports={reports_dir}",
+                ],
+                cwd=str(_REPORT_TESTDATA),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(
+                (proc.stdout + proc.stderr).count(
+                    "Command took >0min, returning 124 (30s)"
+                ),
+                1,
+                proc.stdout + proc.stderr,
+            )
+            child_pid = int(child_pid_file.read_text())
+            if Path("/proc").is_dir():
+                deadline = time.monotonic() + 10
+                while self._is_alive_linux(child_pid):
+                    self.assertLess(
+                        time.monotonic(), deadline, "subproc test child survived"
+                    )
+                    time.sleep(0.05)
+            verdicts = {}
+            for report_file in reports_dir.glob("*.jsonl"):
+                for line in report_file.read_text().splitlines():
+                    row = json.loads(line)
+                    if row.get("type") == "run":
+                        verdicts[row["case_name"]] = (
+                            row["outcome"],
+                            row["outcome_summary"],
+                        )
+            self.assertEqual(verdicts["test_1_fast"][0], "passed")
+            self.assertEqual(
+                verdicts["test_2_hang"], ("timed_out", "timed out after 30s")
+            )
+            self.assertEqual(verdicts["test_3_after"][0], "passed")
+
+    def test_nodeid_file_formats_and_empty_items(self) -> None:
+        import pytest
+
+        run_test = importlib.import_module("run_test")
+        conftest = importlib.import_module("conftest")
+        self.assertEqual(run_test._format_timeout(15), "15s")
+        self.assertEqual(run_test._format_timeout(90), "90s")
+        self.assertEqual(run_test._format_timeout(600), "10min")
+        with tempfile.TemporaryDirectory() as tmp:
+            ids = Path(tmp, "ids")
+            ids.write_text("test/test_a.py::T::test_x\n")
+            plugin = conftest.NodeidFilePlugin(str(ids))
+            # Empty collection (e.g. backend-guarded suite) exits 5 cleanly
+            items: list[Any] = []
+            plugin.pytest_collection_modifyitems(unittest.mock.Mock(), items)
+            self.assertEqual(items, [])
+            # Non-empty collection with no match still fails loudly
+            other = unittest.mock.Mock(nodeid="test/test_a.py::T::test_other")
+            with self.assertRaises(pytest.UsageError):
+                plugin.pytest_collection_modifyitems(unittest.mock.Mock(), [other])
+            # JSON array format preserves nodeids containing embedded newlines
+            multiline = "test/test_a.py::T::test_line1\nline2"
+            ids.write_text(json.dumps([multiline]))
+            json_plugin = conftest.NodeidFilePlugin(str(ids))
+            hit = unittest.mock.Mock(nodeid=multiline)
+            picked = [hit, other]
+            json_plugin.pytest_collection_modifyitems(unittest.mock.Mock(), picked)
+            self.assertEqual(picked, [hit])
+            ok, selected = run_test._class_supervisor_nodeids(
+                [f"--nodeid-file={ids}"], "test_a"
+            )
+            self.assertTrue(ok)
+            self.assertEqual(selected, {multiline})
+            # File with no matching nodeids falls back instead of running all classes
+            self.assertEqual(
+                run_test._class_supervisor_nodeids(
+                    [f"--nodeid-file={ids}"], "other_file"
+                ),
+                (False, None),
+            )
+            # Malformed JSON and non-string entries raise UsageError / fall back
+            for bad in ("[truncated", json.dumps([123])):
+                ids.write_text(bad)
+                with self.assertRaises(pytest.UsageError):
+                    conftest.NodeidFilePlugin(str(ids))
+                self.assertEqual(
+                    run_test._class_supervisor_nodeids(
+                        [f"--nodeid-file={ids}"], "test_a"
+                    ),
+                    (False, None),
+                )
+
+    def test_startup_timeout_does_not_blame_stale_lastrun(self) -> None:
+        run_test = importlib.import_module("run_test")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = (
+                tmp_path
+                / ".pytest_cache/v"
+                / run_test.STEPCURRENT_CACHE_DIR
+                / "startup_hang"
+            )
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "lastrun").write_text('"test/foo.py::T::test_innocent"')
+            out_path = tmp_path / "out.log"
+            options = types.SimpleNamespace(
+                upload_artifacts_while_running=False,
+                test_timeout=1,
+                pytest_xdist_workers=None,
+            )
+            with (
+                unittest.mock.patch.object(run_test, "REPO_ROOT", tmp_path),
+                unittest.mock.patch.object(
+                    run_test, "_run_with_test_timeout", return_value=(124, "startup")
+                ),
+                open(out_path, "w") as out_f,
+            ):
+                rc, was_rerun = run_test.run_test_retries(
+                    [sys.executable, "-c", "pass"],
+                    tmp,
+                    os.environ.copy(),
+                    None,
+                    "startup_hang",
+                    out_f,
+                    True,
+                    "foo",
+                    options,
+                    "foo 1/1",
+                )
+            log_text = out_path.read_text()
+            self.assertEqual(rc, 124, log_text)
+            self.assertFalse(was_rerun)
+            self.assertNotIn("test_innocent", log_text)
+            self.assertNotIn("FAILED CONSISTENTLY:", log_text)
 
 
 if __name__ == "__main__":
