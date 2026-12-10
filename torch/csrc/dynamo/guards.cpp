@@ -2277,6 +2277,69 @@ class ID_MATCH : public LeafGuard {
   intptr_t _expected;
 };
 
+// Checks that `key` is in none of the __dict__s of value.__mro__[:stop]. It
+// walks the current tp_mro, so a __bases__ reassignment is seen without
+// guarding each MRO entry through its own accessor.
+class MRO_ABSENT : public LeafGuard {
+ public:
+  MRO_ABSENT(
+      RootGuardManager* root_guard_manager,
+      py::object key,
+      Py_ssize_t stop,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _key(std::move(key)),
+        _stop(stop) {}
+
+  bool check_nopybind(PyObject* value) override { // borrowed ref
+    if (!PyType_Check(value)) {
+      return false;
+    }
+    PyObject* mro = ((PyTypeObject*)value)->tp_mro;
+    if (mro == nullptr || !PyTuple_CheckExact(mro) ||
+        PyTuple_GET_SIZE(mro) < _stop) {
+      return false;
+    }
+    for (Py_ssize_t i = 0; i < _stop; i++) {
+      PyObject* entry = PyTuple_GET_ITEM(mro, i);
+      if (!PyType_Check(entry)) {
+        return false;
+      }
+#if PY_VERSION_HEX >= 0x030C0000
+      // tp_dict can be NULL on 3.12+, see TypeDictGuardAccessor
+      PyObject* dict = PyType_GetDict((PyTypeObject*)entry); // new ref
+      if (dict == nullptr) {
+        PyErr_Clear();
+        return false;
+      }
+      int result = PyDict_Contains(dict, _key.ptr());
+      Py_DECREF(dict);
+#else
+      PyObject* dict = ((PyTypeObject*)entry)->tp_dict; // borrowed ref
+      if (dict == nullptr) {
+        return false;
+      }
+      int result = PyDict_Contains(dict, _key.ptr());
+#endif
+      if (result != 0) {
+        if (result == -1) {
+          PyErr_Clear();
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  py::object _key;
+  Py_ssize_t _stop;
+};
+
 class NONE_MATCH : public LeafGuard {
  public:
   NONE_MATCH(
@@ -4569,7 +4632,8 @@ class GuardManager {
 
   void record_leaf_guard_properties(
       const std::shared_ptr<LeafGuard>& leaf_guard) {
-    if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(leaf_guard)) {
+    if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(leaf_guard) ||
+        std::dynamic_pointer_cast<MRO_ABSENT>(leaf_guard)) {
       add_dict_tag_replay_guard(leaf_guard);
     }
     std::shared_ptr<RelationalGuard> relational_guard =
@@ -8184,6 +8248,15 @@ PyObject* torch_c_dynamo_guards_init() {
   py::class_<ID_MATCH, LeafGuard, std::shared_ptr<ID_MATCH>>(py_m, "ID_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
       .def("__call__", &ID_MATCH::check);
+  py::class_<MRO_ABSENT, LeafGuard, std::shared_ptr<MRO_ABSENT>>(
+      py_m, "MRO_ABSENT")
+      .def(py::init<
+           RootGuardManager*,
+           py::object,
+           Py_ssize_t,
+           py::list,
+           py::object>())
+      .def("__call__", &MRO_ABSENT::check);
   py::class_<NONE_MATCH, LeafGuard, std::shared_ptr<NONE_MATCH>>(
       py_m, "NONE_MATCH")
       .def(py::init<RootGuardManager*, py::list, py::object>())
@@ -8560,6 +8633,20 @@ PyObject* torch_c_dynamo_guards_init() {
             self.add_leaf_guard(std::make_shared<ID_MATCH>(
                 self.get_root(),
                 std::move(value),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_mro_absent_guard",
+          [](GuardManager& self,
+             py::object key,
+             Py_ssize_t stop,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            self.add_leaf_guard(std::make_shared<MRO_ABSENT>(
+                self.get_root(),
+                std::move(key),
+                stop,
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })
