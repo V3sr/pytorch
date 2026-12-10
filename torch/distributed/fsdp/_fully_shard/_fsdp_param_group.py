@@ -330,7 +330,7 @@ class FSDPParamGroup:
         self.unshard_async_op: bool = False
         # Whether to allocate the gradient reduction buffers on the current
         # stream, see Note [Reduce buffers on the current stream]
-        self.reduce_buffers_in_current_stream: bool = False
+        self.reduce_buffers_in_current_stream: bool = True
         # Whether a reduction used reduce_buffers_in_current_stream, so that a
         # sharded gradient may be on the current stream. It stays set after the
         # option is unset.
